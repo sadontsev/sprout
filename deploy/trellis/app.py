@@ -390,6 +390,15 @@ _suspended: dict[str, str] = {}
 # A trigger, never a source: the app must intersect this against the tokens it actually holds, or a
 # compromised server could name another user's token and have an honest phone sign a claim for it.
 _needs_claim: dict[str, str] = {}
+# _claiming: card tokens whose claim is on its way to the relay right now. The poll loop leaves these
+# alone: `/register` stores the card before the claim is answered, so a tick in that gap pushed to a
+# token that was not bound YET, was refused, and recorded the refused state as the card's last one —
+# which then had nothing "meaningful" to send for minutes after the claim succeeded.
+_claiming: set[str] = set()
+# _bound_at: push token -> monotonic time its claim was last accepted. A push sent before that moment
+# can be answered `not_bound` after it, and that answer is out of date. Neither is persisted: both
+# describe requests in flight, which a restart ends.
+_bound_at: dict[str, float] = {}
 # _outbox: alert banners awaiting delivery. Live-Activity updates deliberately have no queue —
 # they carry state and the next tick resends it — but a banner carries an EVENT, and the edge that
 # produced it fires once. Without this a transient failure lost the notification permanently.
@@ -572,6 +581,7 @@ async def _relay_send(client: httpx.AsyncClient, push_token: str, aps: dict, pri
                       push_type: str) -> int:
     if _canopy is None:
         return 0  # not enrolled yet; the caller treats 0 as "not delivered, change nothing"
+    sent = time.monotonic()
     res = await _canopy.push(push_token, push_type, int(priority), {"aps": aps} if "aps" not in aps else aps)
     if res.token_is_dead:
         return 410
@@ -585,6 +595,8 @@ async def _relay_send(client: httpx.AsyncClient, push_token: str, aps: dict, pri
                       "another tenant holds this token; suspended until a fresh claim wins it back")
         return 0
     if res.outcome is canopy.Outcome.NOT_BOUND:
+        if _bound_at.get(push_token, -1.0) >= sent:
+            return 0  # claimed while this push was in flight; the answer describes the past
         # Routine after a release or an expiry. Ask the device to re-claim; changing nothing else.
         _needs_claim[push_token] = _device_for_token(push_token)
         _log_push_gap(push_token, "not_bound",
@@ -911,7 +923,9 @@ def _pending_key(device: str = "") -> str | None:
             _forget_pending(pending_id)
             print(f"[p2s] pending {key} expired — the app will end that card as an orphan", flush=True)
             _save()
-        elif owner == want:
+        elif owner == want and not registry.has_card(_regs, key, owner):
+            # With a card the start has its token already. It stays pending only until that token is
+            # bound (see /register), and must not capture the next card's token meanwhile.
             return key
     return None
 
@@ -1006,7 +1020,10 @@ async def _chase_adoption(client: httpx.AsyncClient) -> None:
         key, _, device = pending_id.rpartition("|")
         if not key:  # legacy entry written before ids existed
             key, device = pending_id, registry.LEGACY_DEVICE
-        if registry.has_card(_regs, key, device):
+        card = next((c for c in registry.cards(_regs, key) if registry.device_of(c) == device), None)
+        # Stored is not adopted. A card whose token the relay refuses is as frozen as one that never
+        # reported, and the same two steps repair it: the app wakes, or is opened, and claims again.
+        if card is not None and card.get("pushToken") not in _needs_claim:
             _p2s_escalated.pop(pending_id, None)  # adopted; nothing left to chase
             continue
         spent = _p2s_escalated.get(pending_id, 0)
@@ -1015,7 +1032,8 @@ async def _chase_adoption(client: httpx.AsyncClient) -> None:
         # left is a fresh start — but arming is once per live session, so without this the print
         # runs to completion with no card. Reuses the same replacement grant `rearm_after_drop`
         # issues, rather than a second mechanism: one grant, one device, consumed by _remote_start.
-        if rearm_after_unadopted(now - ts, spent, _p2s_rearm_count.get(pending_id, 0)):
+        # Only with no card at all: beside a frozen one, a fresh start would be a second card.
+        if card is None and rearm_after_unadopted(now - ts, spent, _p2s_rearm_count.get(pending_id, 0)):
             _p2s_rearm_count[pending_id] = _p2s_rearm_count.get(pending_id, 0) + 1
             _p2s_rearm[pending_id] = now
             _p2s_started.pop(key, None)
@@ -1211,6 +1229,8 @@ async def _tick(client: httpx.AsyncClient) -> None:
             ds = aggregate_dry_state(status) if d_ams == AGGREGATE_AMS_ID else dry_state(status, d_ams)
             dirty = False
             for dreg in dregs:
+                if dreg.get("pushToken") in _claiming:
+                    continue
                 # Every payload is built per element: the end state merges over THIS device's
                 # lastState and carries ITS icon path (an App-Group path only that device knows),
                 # and envelope() picks the shape from ITS client discriminator. A wrong shape is
@@ -1245,6 +1265,8 @@ async def _tick(client: httpx.AsyncClient) -> None:
         # device, each with its own throttle and its own last-seen state.
         dirty = False
         for creg in list(print_cards):
+            if creg.get("pushToken") in _claiming:
+                continue
             cs = {"printerName": name, "iconUri": creg.get("iconUri", ""), **fields}
             if kind in ("complete", "error", "idle"):
                 code = await _push_end(client, creg, cs)
@@ -1333,7 +1355,9 @@ async def _tick(client: httpx.AsyncClient) -> None:
             # NB `key in _regs` answers "does ANYONE have a card", which is a nearby question and
             # not this one. _remote_start now decides per device, so a phone that has no card still
             # gets a start even when another phone in the house does.
-            if should_start(kind == "live", ident, _p2s_started.get(key), False) or _has_rearm(key):
+            # `live` guards the grant too: one issued just as the print ended must not start a card
+            # for a finished print.
+            if kind == "live" and (should_start(True, ident, _p2s_started.get(key), False) or _has_rearm(key)):
                 await _remote_start(client, key, {"printerName": name, **fields}, f"print {pid} [{ident}]")
             nxt = next_started_for(kind == "live", ident, _p2s_started.get(key))
             if nxt != _p2s_started.get(key):
@@ -1622,6 +1646,9 @@ async def _forward_claim(claim: dict | None, push_token: str, device: str) -> No
 
     res = await _canopy.claim(claim)
     if res.ok:
+        if len(_bound_at) > 512:  # tokens rotate, and only pushes in flight ever read this
+            _bound_at.clear()
+        _bound_at[push_token] = time.monotonic()
         _needs_claim.pop(push_token, None)
         _suspended.pop(push_token, None)
         return True
@@ -1859,6 +1886,28 @@ class StartReg(BaseModel):
     claim: dict | None = None  # see Register.claim
 
 
+def _grant_missed_starts(device: str) -> None:
+    """Let a device that has only now become startable have a card for what is already running.
+
+    `_p2s_started` is per printer, so a print's one start is spent on whichever devices could take it
+    at the time. A phone set up mid-print was therefore never offered one: registered, bound, healthy
+    in every log, and no card until the NEXT print. Observed on a new phone four hours into a print.
+
+    Only on the change from not startable to startable. Granting on every registration would bring a
+    card the user swiped away back at each launch.
+
+    ponytail: a relay that forgets a binding mid-print looks the same, and can bring one swiped card
+    back. Record dismissals per device if that ever shows up.
+    """
+    for key in _p2s_started:
+        pending_id = _pending_id(key, device)
+        if pending_id in _p2s_pending or registry.has_card(_regs, key, device):
+            continue
+        _p2s_rearm[pending_id] = time.time()
+        print(f"[p2s] {device[:8]}… became startable after {key} had started — "
+              f"granting it a card of its own", flush=True)
+
+
 @app.post("/register-start")
 async def register_start(r: StartReg, _: None = Depends(_require_key)) -> dict:
     # Enough to tell ONE app posting twice from TWO devices posting once — which is the whole
@@ -1866,6 +1915,9 @@ async def register_start(r: StartReg, _: None = Depends(_require_key)) -> dict:
     # means one app with two code paths; different device_id means two installs.
     vlog(f"register-start token={r.push_token[:8]}… device={(r.device_id or '-')[:8]}… "
          f"client={r.client} claim={'yes' if r.claim else 'NO'} known={r.push_token in _p2s_tokens}")
+    # Asked before the claim, which is what changes the answer.
+    could_start = any(d == r.device_id and t in _p2s_tokens and t not in _needs_claim
+                      for t, d in _p2s_devices.items())
     bound = await _forward_claim(r.claim, r.push_token, r.device_id or registry.LEGACY_DEVICE)
     vlog(f"register-start token={r.push_token[:8]}… bound={bound}")
     if r.push_token:
@@ -1896,6 +1948,8 @@ async def register_start(r: StartReg, _: None = Depends(_require_key)) -> dict:
                       flush=True)
         if not bound:
             _needs_claim[r.push_token] = r.device_id or registry.LEGACY_DEVICE
+        elif r.device_id and not could_start:
+            _grant_missed_starts(r.device_id)
         _save()
     return {"ok": True, "bound": bound}
 
@@ -2002,7 +2056,8 @@ async def sync(r: Sync, _: None = Depends(_require_key)) -> dict:
             "client": norm_client(r.client),
             "lastPush": 0, "lastState": None,
         })
-        _forget_pending(_pending_id(key, device))
+        # The start stays pending: this binds the token HERE, and only the relay accepting a claim
+        # for it makes the card updatable. `/register` forgets it then.
         known.add(tok)
         # Say what adoption ESTABLISHES and nothing more: Trellis will push to this token from now
         # on. Whether those pushes land is the relay's decision, made by a binding this handler
@@ -2071,12 +2126,16 @@ async def register(r: Register, _: None = Depends(_require_key)) -> dict:
         "lastPush": 0, "lastState": None,
     })
     _suspended.pop(r.push_token, None)  # a fresh registration clears any push suspension
-    if r.kind != "dry":
-        _forget_pending(_pending_id(str(r.printer_id), device))  # reachable again
     _save()
-    bound = await _forward_claim(r.claim, r.push_token, device)
+    _claiming.add(r.push_token)
+    try:
+        bound = await _forward_claim(r.claim, r.push_token, device)
+    finally:
+        _claiming.discard(r.push_token)
     if bound:
-        _needs_claim.pop(r.push_token, None)
+        # Only now. Forgotten before the claim was answered, a refusal left a stored card nobody was
+        # chasing: no wake, no banner, frozen for the whole print.
+        _forget_pending(_pending_id(key, device))
     else:
         # Remember it. Clearing this on an unclaimed registration threw away the one record that
         # this token still needs claiming, so nothing downstream could tell the device to retry.

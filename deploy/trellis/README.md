@@ -218,6 +218,11 @@ Only clients that report those two separately get the grant. The RN app's sole r
 `/sync`, so from it a swipe and a death are indistinguishable — granting on that basis would put a
 deliberately dismissed card back within 45 seconds.
 
+A device that becomes startable **after** the print's one start was spent gets the same grant: a phone
+set up mid-print, or one whose claim only now went through. It is issued by `/register-start`, on the
+change from "no start token the relay accepts" to "has one" and never on a repeat registration, so
+opening the app does not bring a swiped card back.
+
 ### A card nobody claims
 
 A push-to-started card is **frozen at the content the start push created** until the app hands over
@@ -240,6 +245,11 @@ So Trellis now **states the gap and chases it**, rather than waiting for a token
 
 Each step is spent **once per start** (`adoption_step` in `p2s.py`), so a card that is never adopted
 costs one silent push and one banner — not one of each every poll.
+
+**Adopted means the relay accepted a claim for the card's token**, not that Trellis stored the card.
+`/register` stores first and claims second, and a refused claim used to end the chase for a card that
+could not be updated. While that claim is out the poll loop leaves the card alone: a push in the gap
+is refused, and recording it left the card with nothing new to send once the claim went through.
 
 #### The dependency this does not remove
 
