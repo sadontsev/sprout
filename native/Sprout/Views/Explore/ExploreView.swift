@@ -131,6 +131,12 @@ private struct ExploreRoot: View {
                                printerCode: code,
                                printerModel: model.printer?.model) { explore.setFilters($0) }
         }
+        // `initial`, because the printer is changed outside this cover. Nil is "not loaded", not "no
+        // match", so it changes nothing.
+        .onChange(of: model.printer?.model, initial: true) { _, printerModel in
+            guard model.printer != nil else { return }
+            explore.reconcileFilters(printerCode: MWPrinterCode.code(forModel: printerModel))
+        }
         // C6 — the field used to fire only on submit, so every query cost a tap. Keyed on the text,
         // so typing another character cancels this and restarts the wait; `ExploreModel` then
         // cancels the in-flight request itself, and `activeQuery` stops a straggler landing.

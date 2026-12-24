@@ -107,6 +107,7 @@ final class ExploreModelTests: XCTestCase {
         let fake = FakeSearch()
         let m = ExploreModel(searchClient: fake)
 
+        m.query = "benchy"
         m.search("benchy")
         await waitUntil({ m.loading }, "the search never started")
         var inFlight = false
@@ -585,6 +586,7 @@ final class ExploreModelTests: XCTestCase {
     func testLeavingACategoryKeepsTheKeywordAndRefetches() async throws {
         let fake = FakeSearch()
         let m = ExploreModel(searchClient: fake)
+        m.query = "spool"
         m.search("spool")
         await settle()
         await fake.finish(FakeSearch.key("spool"), hits: [7], total: 1)
@@ -663,4 +665,207 @@ final class ExploreModelTests: XCTestCase {
         XCTAssertEqual(m.hits.map(\.id), [5])
     }
 
+    // MARK: The grid and the request can disagree
+
+    private func filtered(printerCode: String? = nil) -> MWSearchFilters {
+        var f = MWSearchFilters()
+        f.customisable = true
+        f.printerCode = printerCode
+        return f
+    }
+
+    /// Search `word` and land `hits`, leaving more to page.
+    private func landed(_ word: String, _ hits: [Int], in m: ExploreModel, _ fake: FakeSearch) async {
+        m.query = word
+        m.search(word)
+        await settle()
+        await fake.finish(FakeSearch.key(word), hits: hits, total: 40, session: "s1")
+        await waitUntil({ m.hits.map(\.id) == hits }, "the search never landed")
+    }
+
+    /// The old results stay up when a new order fails. Paging then asked for page two of the NEW
+    /// order and appended it to them.
+    func testAFailedSortDoesNotPageTheNewOrderOntoTheOldResults() async throws {
+        let fake = FakeSearch()
+        let m = ExploreModel(searchClient: fake)
+        await landed("benchy", [1, 2], in: m, fake)
+
+        m.setSort(.likes)
+        await settle()
+        await fake.fail(FakeSearch.key("benchy", sort: .likes), MakerWorldSearchError(status: 429))
+        await waitUntil({ m.searchError != nil }, "the failure never landed")
+
+        let before = await fake.callCount()
+        m.loadMore(CollectionsClient(baseUrl: nil, apiKey: ""))
+        await settle()
+        let after = await fake.callCount()
+        XCTAssertEqual(after, before, "these results have no next page in that order")
+        XCTAssertEqual(m.hits.map(\.id), [1, 2])
+    }
+
+    /// Filters alone make a request that reads the same while a folder is open.
+    func testAPageThatLandsInsideAFolderIsDiscarded() async throws {
+        for fails in [false, true] {
+            let fake = FakeSearch()
+            let m = ExploreModel(searchClient: fake)
+            let collections = CollectionsClient(baseUrl: nil, apiKey: "")
+            m.setFilters(filtered())
+            await settle()
+            await fake.finish(FakeSearch.key(nil), hits: [1, 2], total: 40)
+            await waitUntil({ m.hits.count == 2 }, "the browse never landed")
+            m.loadMore(collections)
+            await settle()
+
+            m.openCollection(MakerWorldCollection(id: 7, title: "Prints", count: 3), client: collections)
+            await settle()
+            if fails {
+                await fake.fail(FakeSearch.key(nil, offset: 2), MakerWorldSearchError(status: 429))
+            } else {
+                await fake.finish(FakeSearch.key(nil, offset: 2), hits: [3, 4], total: 40)
+            }
+            await waitUntil({ !m.loadingMore }, "the page never came back")
+            XCTAssertTrue(m.hits.isEmpty, "MakerWorld's models are not in this folder")
+            XCTAssertNil(m.loadMoreError, "and its failure is not the folder's")
+        }
+    }
+
+    /// `loadMoreError` stops paging, so one left behind silently ended the next grid at page one.
+    func testAPagingErrorDoesNotFollowYouToAnotherGrid() async throws {
+        let fake = FakeSearch()
+        let m = ExploreModel(searchClient: fake)
+        let collections = CollectionsClient(baseUrl: nil, apiKey: "")
+        await landed("benchy", [1, 2], in: m, fake)
+
+        m.loadMoreError = "page two failed"
+        m.openCollection(MakerWorldCollection(id: 7, title: "Prints", count: 3), client: collections)
+        XCTAssertNil(m.loadMoreError, "the folder has not failed at paging")
+        await settle()
+
+        m.exitMode()
+        await landed("benchy", [1, 2], in: m, fake)
+        m.openCollections(collections)
+        await settle()
+        m.loadMoreError = "the folder's page failed"
+        m.exitMode()
+        XCTAssertNil(m.loadMoreError, "nor have the results you came back to")
+    }
+
+    /// Clearing the field leaves the results up, and the next category must not be narrowed by the
+    /// word that is no longer there.
+    func testACategoryAfterClearingTheFieldIsNotNarrowedByTheOldWord() async throws {
+        for field in ["", "  ", "https://makerworld.com/en/models/40146"] {
+            let fake = FakeSearch()
+            let m = ExploreModel(searchClient: fake)
+            await landed("benchy", [1, 2], in: m, fake)
+
+            m.query = field
+            m.browse(MWNav(key: "category_400", name: "Household"))
+            await settle()
+            let last = await fake.requests.last
+            XCTAssertNil(last?.keyword, "the field says \(field.debugDescription)")
+            XCTAssertEqual(last?.categoryId, 400)
+        }
+    }
+
+    /// "Trending" sets the order. Leaving it by any door has to put the order back.
+    func testLeavingTrendingForACategoryDropsTheTrendingOrder() async throws {
+        for viaCollections in [false, true] {
+            let fake = FakeSearch()
+            let m = ExploreModel(searchClient: fake)
+            m.browse(MWNav(key: "Trending", name: "Trending"))
+            await settle()
+            if viaCollections {
+                m.openCollections(CollectionsClient(baseUrl: nil, apiKey: ""))
+                await settle()
+            }
+            m.browse(MWNav(key: "category_400", name: "Household"))
+            await settle()
+            let last = await fake.requests.last
+            XCTAssertEqual(last?.sort, .relevance)
+            XCTAssertEqual(m.sort, .relevance, "and the menu must say so")
+        }
+    }
+
+    func testLeavingCollectionsReturnsToTrendingInItsOwnOrder() async throws {
+        let fake = FakeSearch()
+        let m = ExploreModel(searchClient: fake)
+        m.browse(MWNav(key: "Trending", name: "Trending"))
+        await settle()
+        await fake.finish(FakeSearch.key(nil, sort: .trending), hits: [1, 2], total: 2)
+        await waitUntil({ m.hits.count == 2 })
+        m.openCollections(CollectionsClient(baseUrl: nil, apiKey: ""))
+        await settle()
+
+        m.exitMode()
+        await settle()
+        XCTAssertEqual(m.sort, .trending)
+        XCTAssertEqual(m.hits.map(\.id), [1, 2])
+        let calls = await fake.callCount()
+        XCTAssertEqual(calls, 1, "the same results, restored without a round trip")
+    }
+
+    /// Opening collections before a new search had landed remembered the OLD results under the NEW
+    /// word, and leaving put that pair on screen.
+    func testLeavingCollectionsRefetchesWhenTheSearchHadNotLanded() async throws {
+        let fake = FakeSearch()
+        let m = ExploreModel(searchClient: fake)
+        await landed("benchy", [1, 2], in: m, fake)
+        m.query = "spool"
+        m.search("spool")
+        await settle()
+        m.openCollections(CollectionsClient(baseUrl: nil, apiKey: ""))
+        await settle()
+
+        m.exitMode()
+        await settle()
+        XCTAssertEqual(m.activeQuery, "spool")
+        await fake.finish(FakeSearch.key("spool"), hits: [9], total: 1)
+        await waitUntil({ m.hits.map(\.id) == [9] }, "spool was never asked for again")
+    }
+
+    // MARK: A printer filter names one printer
+
+    func testChangingThePrinterDropsTheOldOnesFilterAndRefetches() async throws {
+        let fake = FakeSearch()
+        let m = ExploreModel(searchClient: fake)
+        m.setFilters(filtered(printerCode: "O1C2"))
+        await settle()
+
+        m.reconcileFilters(printerCode: "O1C2")
+        await settle()
+        var calls = await fake.callCount()
+        XCTAssertEqual(calls, 1, "the same printer changes nothing")
+
+        m.reconcileFilters(printerCode: "N2S")
+        await settle()
+        let last = await fake.requests.last
+        calls = await fake.callCount()
+        XCTAssertEqual(calls, 2)
+        XCTAssertNil(last?.filters.printerCode)
+        XCTAssertEqual(last?.filters.customisable, true, "only the printer was wrong")
+    }
+
+    /// Nothing can be fetched inside a folder, so the correction has to surface on the way out.
+    func testAPrinterChangedInsideAFolderRefetchesOnLeaving() async throws {
+        let fake = FakeSearch()
+        let m = ExploreModel(searchClient: fake)
+        m.setFilters(filtered(printerCode: "O1C2"))
+        await settle()
+        await fake.finish(FakeSearch.key(nil), hits: [1], total: 1)
+        await waitUntil({ m.hits.count == 1 })
+        m.openCollections(CollectionsClient(baseUrl: nil, apiKey: ""))
+        await settle()
+
+        m.reconcileFilters(printerCode: "N2S")
+        await settle()
+        var calls = await fake.callCount()
+        XCTAssertEqual(calls, 1, "a folder takes no filter")
+
+        m.exitMode()
+        await settle()
+        calls = await fake.callCount()
+        let last = await fake.requests.last
+        XCTAssertEqual(calls, 2, "the remembered results were for the other printer")
+        XCTAssertNil(last?.filters.printerCode)
+    }
 }
