@@ -256,14 +256,18 @@ final class LiveActivityController {
     /// `body` is handed the claim — nil when the server signs locally or the claim could not be
     /// built — and returns the request to send. It takes plain values, captured by the caller on the
     /// main actor, because it runs inside the sequencer and cannot read this controller's state.
+    ///
+    /// Nil when this token already has a claim queued: nothing was sent, so the caller clears its
+    /// retry stamp and the next tick asks again once that claim has had its answer.
     private func claimAndPost<Body: Encodable & Sendable>(
         _ path: String,
         token: String,
         kind: ClaimBuilder.BindingKind,
         vouchNonce: String?,
         body: @escaping @Sendable (ClaimBuilder.Claim?) -> Body
-    ) async -> PostOutcome {
-        await claims.submit(
+    ) async -> PostOutcome? {
+        await claims.submitOnce(
+            token: token,
             build: { [self] in await self.buildClaim(token: token, kind: kind, vouchNonce: vouchNonce) },
             send: { [self] claim in await self.postWithReason(path, token: token, body: body(claim)) }
         )
@@ -795,10 +799,14 @@ final class LiveActivityController {
                     // next one carries it.
                     let icon = self.glyphUri
                     let device = self.deviceID
-                    let result = await self.claimAndPost(
-                        "/register-start", token: token, kind: .start, vouchNonce: nil
-                    ) { claim in
-                        StartRegistration(pushToken: token, iconUri: icon, deviceId: device, claim: claim)
+                    guard let result = await self.claimAndPost(
+                        "/register-start", token: token, kind: .start, vouchNonce: nil,
+                        body: { claim in
+                            StartRegistration(pushToken: token, iconUri: icon, deviceId: device, claim: claim)
+                        }
+                    ) else {
+                        self.lastRegisterAttempt[token] = nil
+                        continue
                     }
                     if result.ok && result.bound {
                         self.pending.remove(token: token)
@@ -1177,10 +1185,14 @@ final class LiveActivityController {
                 let token = intent.token
                 let icon = glyphUri
                 let device = deviceID
-                let result = await claimAndPost(
-                    "/register-start", token: token, kind: .start, vouchNonce: intent.vouchNonce
-                ) { claim in
-                    StartRegistration(pushToken: token, iconUri: icon, deviceId: device, claim: claim)
+                guard let result = await claimAndPost(
+                    "/register-start", token: token, kind: .start, vouchNonce: intent.vouchNonce,
+                    body: { claim in
+                        StartRegistration(pushToken: token, iconUri: icon, deviceId: device, claim: claim)
+                    }
+                ) else {
+                    lastRegisterAttempt[token] = nil
+                    continue
                 }
                 if result.ok && result.bound {
                     pending.remove(token: intent.token)
@@ -1190,10 +1202,14 @@ final class LiveActivityController {
             case ClaimBuilder.BindingKind.device.rawValue:
                 let token = intent.token
                 let device = deviceID
-                let result = await claimAndPost(
-                    "/register-device", token: token, kind: .device, vouchNonce: intent.vouchNonce
-                ) { claim in
-                    DeviceRegistration(deviceToken: token, deviceId: device, claim: claim)
+                guard let result = await claimAndPost(
+                    "/register-device", token: token, kind: .device, vouchNonce: intent.vouchNonce,
+                    body: { claim in
+                        DeviceRegistration(deviceToken: token, deviceId: device, claim: claim)
+                    }
+                ) else {
+                    lastRegisterAttempt[token] = nil
+                    continue
                 }
                 if result.ok && result.bound {
                     pending.remove(token: intent.token)
@@ -1261,10 +1277,16 @@ final class LiveActivityController {
         // Deliberately NOT queued in `pending`: card tokens are retried by `flushRegistrations`,
         // which walks the live activities, and `flushPending` explicitly skips the `.activity` kind.
         // Adding one here only planted an entry nothing would ever consume or clear.
-        let result = await claimAndPost("/register", token: token, kind: .activity, vouchNonce: nil) { claim in
-            LiveActivityController.cardRegistration(
-                attributes: attributes, state: state, token: token, deviceId: device, claim: claim
-            )
+        guard let result = await claimAndPost(
+            "/register", token: token, kind: .activity, vouchNonce: nil,
+            body: { claim in
+                LiveActivityController.cardRegistration(
+                    attributes: attributes, state: state, token: token, deviceId: device, claim: claim
+                )
+            }
+        ) else {
+            lastRegisterAttempt[pair] = nil
+            return
         }
         // Finalised ONLY when the relay can actually push to this token. Trellis answers 200 for a
         // registration it stored but could not bind — which is the normal outcome when App Attest
