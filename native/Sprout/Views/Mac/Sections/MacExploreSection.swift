@@ -459,6 +459,24 @@ struct MacExploreSection: View {
             if explore.loadingMore {
                 ProgressView().controlSize(.small).padding(.bottom, 18)
             }
+
+            // A page that failed mid-scroll. Without this row the grid simply stopped, which reads as
+            // the end of the results, and nothing could ask again.
+            if let note = explore.loadMoreError {
+                HStack(spacing: 8) {
+                    Text(verbatim: note)
+                        .font(.system(size: caption))
+                        .foregroundStyle(c.t2)
+                    Button("Retry") {
+                        // Cleared first: `loadMore` refuses to run while it is set.
+                        explore.loadMoreError = nil
+                        explore.loadMore(collectionsClient)
+                    }
+                    .controlSize(.small)
+                }
+                .padding(.horizontal, m.gutter)
+                .padding(.bottom, 18)
+            }
         }
         // Rule 1: while a replacement is in flight the outgoing results stay, dimmed, rather than the
         // grid blanking. Never `hits = []` first.

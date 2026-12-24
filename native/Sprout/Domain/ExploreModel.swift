@@ -33,6 +33,10 @@ final class ExploreModel {
     private(set) var filters = MWSearchFilters()
     /// The first page's `searchSessionId`, echoed on later pages so paging stays on one ranking.
     private var sessionId: String?
+    /// The request whose answer `hits` is. Not `currentRequest()`: the outgoing results stay up while
+    /// a replacement loads and after it fails, so for that long the controls describe one result set
+    /// and the grid holds another.
+    private var shown: MWSearchRequest?
     /// A page that failed mid-scroll. Shown under the grid; a 429 must not look like the end.
     var loadMoreError: String?
     /// Typeahead for what is in the field.
@@ -94,6 +98,7 @@ final class ExploreModel {
         var nav: String?
         var hits: [MWSearchHit]
         var total: Int?
+        var shown: MWSearchRequest?
     }
 
     /// True when there is a mode to leave — drives whether a selected chip is a toggle.
@@ -112,7 +117,7 @@ final class ExploreModel {
     /// Remember the result set being replaced, but only if it is one worth coming back to.
     private func rememberCurrent() {
         guard !isCold, !showingCollections, activeCollection == nil else { return }
-        previous = Snapshot(query: activeQuery, nav: activeNav, hits: hits, total: hitTotal)
+        previous = Snapshot(query: activeQuery, nav: activeNav, hits: hits, total: hitTotal, shown: shown)
     }
 
     /// Turn the current mode off and go back to what was underneath.
@@ -128,6 +133,7 @@ final class ExploreModel {
         fetch?.cancel()
         loading = false
         searchError = nil
+        loadMoreError = nil
 
         if showingCollections || activeCollection != nil {
             showingCollections = false
@@ -135,9 +141,15 @@ final class ExploreModel {
             if let previous {
                 activeQuery = previous.query
                 activeNav = previous.nav
+                if previous.nav == "Trending" { sort = .trending }
                 hits = previous.hits
                 hitTotal = previous.total
+                shown = previous.shown
                 self.previous = nil
+                // Restored without a round trip only if these results answer the restored request.
+                // They do not when collections were opened before a new search had landed, or when
+                // the filters were reconciled against another printer meanwhile.
+                if isCold { goCold() } else if currentRequest() != shown { fetchCurrent() }
             } else {
                 // Nothing underneath — go back to the cold screen rather than an empty grid that
                 // looks like a search returning nothing.
@@ -148,13 +160,19 @@ final class ExploreModel {
             return
         }
 
-        if activeNav == "Trending" { sort = .relevance }
-        activeNav = nil
+        leaveNav()
         if isCold {
             goCold()
         } else {
             fetchCurrent()
         }
+    }
+
+    /// Drop the category, and the order that came with it. "Trending" is a nav that sets `sort`, so
+    /// clearing the nav alone left the next category quietly listed in trending order.
+    private func leaveNav() {
+        if activeNav == "Trending" { sort = .relevance }
+        activeNav = nil
     }
 
     /// Back to the cold screen: no results, no in-flight request, and no errors from a request
@@ -172,6 +190,7 @@ final class ExploreModel {
         loadMoreError = nil
         hits = []
         hitTotal = nil
+        shown = nil
         sessionId = nil
     }
 
@@ -207,6 +226,15 @@ final class ExploreModel {
         return r
     }
 
+    /// Whether an answer to `request` still belongs on screen.
+    ///
+    /// The equality alone was not enough. With no keyword and no category — filters alone, or an
+    /// order alone — the request reads the same while a folder is open, so a late MakerWorld page
+    /// was merged into the folder's own models.
+    private func stillAsks(_ request: MWSearchRequest) -> Bool {
+        acceptsMakerWorldRequest && currentRequest(offset: request.offset) == request
+    }
+
     // MARK: Fetching
 
     /// One entry point for every result set, so the reset, the cancel and the write barrier cannot
@@ -220,9 +248,11 @@ final class ExploreModel {
                             _ work: @escaping @MainActor (ExploreModel) async throws -> Void) {
         fetch?.cancel()
         searchError = nil
+        loadMoreError = nil     // it belongs to the result set being replaced
         if !keepContent {
             hits = []
             hitTotal = nil
+            shown = nil
         }
         loading = true
         fetch = Task { @MainActor in
@@ -259,8 +289,13 @@ final class ExploreModel {
     func browse(_ nav: MWNav) {
         showingCollections = false
         activeCollection = nil
+        // Only a keyword the field still shows may narrow this. Clearing the field leaves the results
+        // up on purpose, but the next category was then narrowed by a word nobody could see.
+        if case .search = intent {} else { activeQuery = nil }
+        leaveNav()
         activeNav = nav.key
         if nav.key == "Trending" { sort = .trending }
+        previous = nil          // a way out of collections, like `search`
         fetchCurrent()
     }
 
@@ -283,15 +318,30 @@ final class ExploreModel {
         if isCold { goCold() } else { fetchCurrent() }
     }
 
+    /// Drop a "prints on my printer" filter that names a printer no longer selected.
+    ///
+    /// The filter sheet reconciled its own draft, so the stale code was corrected only for someone
+    /// who opened the sheet and pressed Done. Until then every search went out for the old printer.
+    /// Unlike `setFilters` this also applies inside a folder: nothing is fetched there, and leaving
+    /// it refetches because the restored results no longer answer the request.
+    func reconcileFilters(printerCode: String?) {
+        let fixed = filters.reconciled(printerCode: printerCode)
+        guard fixed != filters else { return }
+        filters = fixed
+        guard acceptsMakerWorldRequest else { return }
+        if isCold { goCold() } else { fetchCurrent() }
+    }
+
     /// Fetch page one of `currentRequest()`. Shared by search, browse, sort, filters and refresh
     /// so the reset, the cancel and the write barrier cannot drift apart between them.
     private func fetchCurrent() {
         let request = currentRequest()
         startFetch { m in
             let page = try await m.searchClient.page(request)
-            guard m.currentRequest() == request else { return }   // the screen moved on
+            guard m.stillAsks(request) else { return }   // the screen moved on
             m.hits = page.hits ?? []
             m.hitTotal = page.total
+            m.shown = request
             m.sessionId = page.searchSessionId
             m.loadMoreError = nil
         }
@@ -351,7 +401,7 @@ final class ExploreModel {
         rememberCurrent()
         showingCollections = true
         activeCollection = nil
-        activeNav = nil
+        leaveNav()
         activeQuery = nil
         // The grid is being replaced by a folder LIST, so keeping designs underneath would show
         // content that has nothing to do with what is loading.
@@ -377,7 +427,7 @@ final class ExploreModel {
     func openCollection(_ folder: MakerWorldCollection, client: CollectionsClient) {
         showingCollections = false
         activeCollection = folder
-        activeNav = nil
+        leaveNav()
         activeQuery = nil
         startFetch(keepContent: false) { m in
             let page = try await client.designs(in: folder.id)
@@ -423,6 +473,9 @@ final class ExploreModel {
         guard hasMore, !loadingMore, !loading, loadMoreError == nil else { return }
         let offset = hits.count
         let folder = activeCollection
+        // The next page of what is on screen, or nothing. After a failed sort or filter change the old
+        // results are still up, and paging then appended the new order's page two to them.
+        guard folder != nil || currentRequest() == shown else { return }
         let request = currentRequest(offset: offset)
         loadingMore = true
         Task { @MainActor in
@@ -435,7 +488,7 @@ final class ExploreModel {
                 } else {
                     page = try await searchClient.page(request)
                     // The same result set must still be on screen, or this page belongs to nothing.
-                    guard currentRequest(offset: offset) == request else { return }
+                    guard stillAsks(request) else { return }
                 }
                 // merge, not append: the endpoint's ordering is unstable between calls, so paging by
                 // offset genuinely repeats models — and duplicate ForEach ids are undefined
@@ -449,8 +502,7 @@ final class ExploreModel {
                 // under a result set the user has since replaced. Without this, a slow "benchy"
                 // page two that 429s after the user searched "spool" wrote its error under spool's
                 // results.
-                guard folder != nil ? activeCollection?.id == folder?.id
-                    : currentRequest(offset: offset) == request
+                guard folder != nil ? activeCollection?.id == folder?.id : stillAsks(request)
                 else { return }
                 loadMoreError = error.localizedDescription
             }

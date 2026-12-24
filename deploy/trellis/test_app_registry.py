@@ -1211,3 +1211,233 @@ class SyncAdoptionSaysOnlyWhatItKnows(unittest.TestCase):
         self.assertIn("adopted 2 -> token tok-new", log)
         self.assertNotIn("card is now updatable", log,
                          "adoption creates no binding, so it cannot promise that pushes land")
+
+
+class _RegistryHarness(unittest.TestCase):
+    """Module state, a stand-in relay and one real poll. Holds no tests of its own."""
+
+    TOKEN = "tok-card"
+    PENDING = "1|phoneA"
+
+    def setUp(self):
+        la.app.dependency_overrides[la._require_key] = lambda: None
+        self.client = TestClient(la.app)
+        for name, value in {
+            "_regs": {}, "_needs_claim": {}, "_suspended": {}, "_p2s_tokens": [], "_p2s_icons": {},
+            "_p2s_clients": {}, "_p2s_devices": {}, "_p2s_escalated": {}, "_p2s_rearm": {},
+            "_p2s_rearm_count": {}, "_p2s_started": {}, "_device_tokens": [], "_bound_at": {},
+            "_claiming": set(), "_p2s_pending": {self.PENDING: time.time()}, "_canopy": None,
+            "_last_kind": {}, "_wake_due": {}, "_woke": {}, "_save": lambda: None,
+        }.items():
+            self._set(name, value)
+        self.woke = []
+
+        async def wake(_client, label, force=False):
+            self.woke.append(label)
+            return True
+
+        self._set("_wake_devices", wake)
+
+    _ABSENT = object()
+
+    def _set(self, name, value):
+        """Replace a module global for this test, restoring exactly what was there after it."""
+        old = getattr(la, name, self._ABSENT)
+        setattr(la, name, value)
+        self.addCleanup(lambda: delattr(la, name) if old is self._ABSENT else setattr(la, name, old))
+
+    def tearDown(self):
+        la.app.dependency_overrides.clear()
+
+    def relay(self, claim_ok=True, reason="", during_claim=None):
+        class Relay:
+            credentials = object()
+
+            async def claim(self, _claim):
+                if during_claim:
+                    await during_claim()
+                return la.canopy.ClaimResult(ok=claim_ok, reason=reason)
+
+        la._canopy = Relay()
+
+    def register(self, kind="print", **extra):
+        return self.client.post("/register", json={
+            "printer_id": 1, "push_token": self.TOKEN, "printer_name": "P", "kind": kind,
+            "device_id": "phoneA", "client": "native", "claim": {"any": "claim"}, **extra,
+        })
+
+    def chase(self, age):
+        la._p2s_pending[self.PENDING] = time.time() - age
+        asyncio.run(la._chase_adoption(None))
+
+    def tick(self, state="RUNNING"):
+        """One real poll of printer 1, with Bambuddy and APNs stubbed. Returns the tokens pushed."""
+        pushed = []
+
+        async def status(_client, _pid):
+            return {"connected": True, "state": state, "progress": 10, "subtask_name": "x"}
+
+        async def update(_client, reg, _cs, _prio="5"):
+            pushed.append(reg["pushToken"])
+            return 200
+
+        async def start(_client, tok, _cs, printer_id, ams_id, la_client=la.EXPO):
+            pushed.append(tok)
+            return 200
+
+        async def end(_client, _reg, _cs):
+            return 200
+
+        async def run():
+            real = la._get_status, la._push_update, la._push_start, la._push_end
+            la._get_status, la._push_update, la._push_start, la._push_end = status, update, start, end
+            try:
+                await la._tick(None)
+            finally:
+                la._get_status, la._push_update, la._push_start, la._push_end = real
+
+        self._pushed = pushed
+        return run()
+
+@unittest.skipUnless(HAVE_DEPS, "service dependencies not installed")
+class ACardIsAdoptedOnlyOnceItsTokenIsBound(_RegistryHarness):
+    """The gap between storing a card and the relay accepting its claim, from every side.
+
+    `/register` stores first and claims second, on purpose (see ARefusedClaimKeepsTheCard). That
+    left two holes: a refusal ended the adoption chase although the card could not be updated, and
+    the poll loop could push into the gap and record the refusal as the card's last state.
+    """
+
+    def test_a_refused_claim_keeps_the_start_pending(self):
+        self.relay(claim_ok=False, reason="attestation_invalid")
+        self.assertEqual(self.register().status_code, 403)
+        self.assertIn(self.PENDING, la._p2s_pending,
+                      "nothing would chase the card, and it would stay frozen for the whole print")
+
+    def test_an_accepted_claim_ends_the_chase(self):
+        self.relay()
+        self.assertEqual(self.register().status_code, 200)
+        self.assertNotIn(self.PENDING, la._p2s_pending)
+
+    def test_an_accepted_drying_claim_ends_its_own_chase(self):
+        la._p2s_pending = {"dry:1:0|phoneA": time.time(), self.PENDING: time.time()}
+        self.relay()
+        self.register(kind="dry", ams_id=0)
+        self.assertEqual(list(la._p2s_pending), [self.PENDING])
+
+    def test_a_stored_card_the_relay_refuses_is_still_woken(self):
+        self.relay(claim_ok=False, reason="attestation_invalid")
+        self.register()
+        la._needs_claim[self.TOKEN] = "phoneA"  # what the first push's `not_bound` records
+        self.chase(age=100)
+        self.assertEqual(len(self.woke), 1)
+
+    def test_a_frozen_card_is_never_given_a_second_one(self):
+        self.relay(claim_ok=False, reason="attestation_invalid")
+        self.register()
+        la._needs_claim[self.TOKEN] = "phoneA"
+        la._p2s_escalated[self.PENDING] = 2
+        self.chase(age=5000)
+        self.assertEqual(la._p2s_rearm, {}, "a fresh start beside a frozen card is two cards")
+
+    def test_a_start_that_has_its_card_does_not_capture_the_next_token(self):
+        self.relay(claim_ok=False, reason="attestation_invalid")
+        self.register()
+        la._p2s_pending["dry:1:0|phoneA"] = time.time()
+        self.client.post("/sync", json={
+            "tokens": [self.TOKEN, "tok-dry"], "device_id": "phoneA", "client": "native"})
+        self.assertEqual([c["pushToken"] for c in la._regs["1"]], [self.TOKEN])
+        self.assertEqual([c["pushToken"] for c in la._regs["dry:1:0"]], ["tok-dry"])
+
+    def test_the_poll_leaves_a_card_alone_while_its_claim_is_out(self):
+        self.relay(during_claim=lambda: self.tick())
+        self.assertEqual(self.register().status_code, 200)
+        self.assertEqual(self._pushed, [], "the token was not bound yet; the push could only fail")
+        self.assertIsNone(la._regs["1"][0]["lastState"], "or the next tick has nothing new to send")
+
+        asyncio.run(self.tick())
+        self.assertEqual(self._pushed, [self.TOKEN], "bound now, so the card gets its first update")
+
+    def test_a_failed_claim_does_not_leave_the_card_skipped(self):
+        self.relay(claim_ok=False, reason="attestation_invalid")
+        self.register()
+        self.assertEqual(la._claiming, set())
+
+    def test_a_not_bound_answer_older_than_the_claim_is_ignored(self):
+        """The push left before the claim and was answered after it."""
+        async def push(*_a):
+            la._bound_at[self.TOKEN] = time.monotonic()
+            return la.canopy.PushResult(outcome=la.canopy.Outcome.NOT_BOUND)
+
+        self.relay()
+        la._canopy.push = push
+        asyncio.run(la._relay_send(None, self.TOKEN, {}, "5", "liveactivity"))
+        self.assertNotIn(self.TOKEN, la._needs_claim)
+
+    def test_a_current_not_bound_answer_still_counts(self):
+        async def push(*_a):
+            return la.canopy.PushResult(outcome=la.canopy.Outcome.NOT_BOUND)
+
+        la._bound_at[self.TOKEN] = time.monotonic() - 60
+        self.relay()
+        la._canopy.push = push
+        asyncio.run(la._relay_send(None, self.TOKEN, {}, "5", "liveactivity"))
+        self.assertIn(self.TOKEN, la._needs_claim)
+
+
+@unittest.skipUnless(HAVE_DEPS, "service dependencies not installed")
+class APhoneSetUpMidPrintGetsACard(_RegistryHarness):
+    """Observed 2026-12-24: a new phone, registered and bound four hours into a print, had no card.
+
+    The print's one start had gone to the device identity that existed when it began, and
+    `_p2s_started` is per printer, so the new phone was never offered one.
+    """
+
+    def setUp(self):
+        super().setUp()
+        la._p2s_pending = {}
+        la._p2s_started = {"1": "a305"}
+
+    def register_start(self, token="start-new", device="phoneB", claim=True):
+        return self.client.post("/register-start", json={
+            "push_token": token, "device_id": device, "client": "native",
+            "claim": {"any": "claim"} if claim else None})
+
+    def poll(self, state="RUNNING"):
+        la._regs.setdefault("1", [{"printerId": 1, "pushToken": "old", "deviceId": "phoneA",
+                                   "client": "native", "lastPush": time.time(), "lastState": None}])
+        asyncio.run(self.tick(state))
+        return [t for t in self._pushed if t.startswith("start-")]
+
+    def test_the_new_phone_gets_one_card(self):
+        self.relay()
+        self.register_start()
+        self.assertEqual(self.poll(), ["start-new"])
+        self.assertEqual(self.poll(), [], "one card, not one per poll")
+
+    def test_it_is_granted_when_the_claim_lands_not_before(self):
+        self.relay()
+        self.register_start(claim=False)
+        self.assertEqual(la._p2s_rearm, {}, "the relay would refuse the start")
+        self.register_start()
+        self.assertEqual(self.poll(), ["start-new"])
+
+    def test_registering_again_does_not_bring_a_swiped_card_back(self):
+        self.relay()
+        self.register_start()
+        self.poll()
+        la._p2s_pending = {}  # adopted, then swiped away
+        self.register_start()
+        self.register_start(token="start-rotated")
+        self.assertEqual(self.poll(), [])
+
+    def test_a_phone_that_already_has_the_card_is_not_granted_another(self):
+        la._regs = {"1": [{"printerId": 1, "pushToken": "t", "deviceId": "phoneB"}]}
+        self.relay()
+        self.register_start()
+        self.assertEqual(la._p2s_rearm, {})
+
+    def test_a_grant_does_not_start_a_card_for_a_finished_print(self):
+        self.relay()
+        self.register_start()
+        self.assertEqual(self.poll("FINISH"), [])

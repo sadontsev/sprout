@@ -159,4 +159,43 @@ final class ClaimSequencerTests: XCTestCase {
         let results = await [slow, fast]
         XCTAssertEqual(results, ["sent slow", "sent fast"])
     }
+
+    /// A retry that comes due while the first attempt is still queued must add nothing. Against a
+    /// server taking twenty seconds a claim, each pass otherwise queued another copy of every token.
+    func testATokenAlreadyQueuedIsNotQueuedAgain() async {
+        let sequencer = ClaimSequencer()
+        let log = EventLog()
+        let (running, started) = AsyncStream<Void>.makeStream()
+        let (release, finish) = AsyncStream<Void>.makeStream()
+
+        @Sendable func submit(_ token: String, wait: Bool = false) async -> String? {
+            await sequencer.submitOnce(
+                token: token,
+                build: { () -> String in
+                    await log.record(token)
+                    if wait {
+                        started.finish()
+                        for await _ in release {}
+                    }
+                    return token
+                },
+                send: { (built: String) -> String in "sent \(built)" }
+            )
+        }
+
+        async let first = submit("card", wait: true)
+        for await _ in running {}
+        async let other = submit("start")
+        let duplicate = await submit("card")
+        XCTAssertNil(duplicate, "the caller must be able to tell that nothing was sent")
+
+        finish.finish()
+        let results = await [first, other]
+        XCTAssertEqual(results, ["sent card", "sent start"], "another token still waits its turn")
+
+        let again = await submit("card")
+        XCTAssertEqual(again, "sent card", "answered, so it may be asked about again")
+        let events = await log.events
+        XCTAssertEqual(events, ["card", "start", "card"])
+    }
 }

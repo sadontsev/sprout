@@ -307,13 +307,19 @@ Invariants that are load-bearing, each learnt expensively:
   opaque `attestation_invalid`, deliberately. It had landed on one of the three requests on most
   days for a month before it hit a print card and froze that card for the whole print. Every claim
   now goes through `ClaimSequencer`, which runs challenge → proof → POST as one unit; its tests
-  model the relay's rule and include a control that reproduces the race.
+  model the relay's rule and include a control that reproduces the race. Registrations use
+  `submitOnce`, which queues a token at most once: the retry clock starts when a claim is queued, so
+  a slow Trellis otherwise collected another copy of every token each time it came due.
 - **A refused claim is not an unbound token.** The relay leaves an existing binding untouched when
   it refuses a new claim, and Trellis's `_needs_claim` STOPS pushes — so a refusal must not be
   recorded there. The evidence that a token is unbound is the relay answering `not_bound` to a push,
   which `_relay_send` already records. What a refusal must never do is lose the CARD: `/register`
   stores before it forwards the claim, because a card Trellis does not know comes back from the
-  next `/sync` in `end`, and the app ends it.
+  next `/sync` in `end`, and the app ends it. Stored is still not adopted: the start stays in
+  `_p2s_pending`, and is chased, until a claim is accepted.
+- **A print's one start is spent per PRINTER, so a phone that registers mid-print missed it.**
+  `/register-start` grants that device its own start when it first becomes startable. "Has this print
+  been started?" and "has this phone been offered a card?" are different questions.
 
 ## Shipping
 

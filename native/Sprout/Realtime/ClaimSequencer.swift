@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// Builds a claim and DELIVERS it as one unit, one claim at a time.
 ///
@@ -25,6 +26,8 @@ import Foundation
 /// challenge until the earlier one's POST has returned, which means no counter can overtake another.
 final class ClaimSequencer: Sendable {
     private let gate = SerialGate()
+    /// Tokens with a claim queued or running, for `submitOnce`.
+    private let queued = OSAllocatedUnfairLock(initialState: Set<String>())
 
     /// Runs `build`, hands its result to `send`, and returns what `send` said — with nothing from
     /// any other submission allowed to start in between.
@@ -33,5 +36,22 @@ final class ClaimSequencer: Sendable {
         send: @escaping @Sendable (Claim) async -> Outcome
     ) async -> Outcome {
         await gate.run { await send(await build()) }
+    }
+
+    /// `submit`, unless `token` already has a claim queued or running — then nil, and nothing is sent.
+    ///
+    /// Registrations retry on a clock that starts when they are QUEUED, and a unit can take twenty
+    /// seconds against a server that is not answering. Three tokens deep, the retry came due before
+    /// the first attempt had even run, so every pass added another copy: a slow Trellis was handed a
+    /// growing backlog of claims for tokens it had already been asked about, and the one that
+    /// mattered waited behind all of them.
+    func submitOnce<Claim: Sendable, Outcome: Sendable>(
+        token: String,
+        build: @escaping @Sendable () async -> Claim,
+        send: @escaping @Sendable (Claim) async -> Outcome
+    ) async -> Outcome? {
+        guard queued.withLock({ $0.insert(token).inserted }) else { return nil }
+        defer { queued.withLock { _ = $0.remove(token) } }
+        return await submit(build: build, send: send)
     }
 }
