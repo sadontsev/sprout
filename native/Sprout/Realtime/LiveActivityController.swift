@@ -838,8 +838,12 @@ final class LiveActivityController {
                         isLive: $0.activityState == .active)
                 }))
         guard !doomed.isEmpty else { return }
-        for activity in all where doomed.contains(activity.id) {
-            Task { await activity.end(nil, dismissalPolicy: .immediate) }
+        // Re-read inside the task rather than captured from `all`: as in `upsert`, an `Activity` held
+        // by a local cannot cross into the nonisolated `end`, but a fresh loop binding can.
+        Task {
+            for activity in Activity<PrintActivityAttributes>.activities where doomed.contains(activity.id) {
+                await activity.end(nil, dismissalPolicy: .immediate)
+            }
         }
     }
 
