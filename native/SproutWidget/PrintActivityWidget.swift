@@ -723,11 +723,6 @@ enum LiveActivityShots {
         DryUnitRows(rows: rows, tint: Color(hexString: tint))
             .environment(\.colorScheme, .dark)
     }
-
-    /// True when this state has temperatures to show at all — mirrors `TempsRow.hasAny`.
-    static func hasTemps(_ state: PrintActivityAttributes.ContentState) -> Bool {
-        TempsRow(state: state, tint: .green).hasAny
-    }
 }
 #endif
 

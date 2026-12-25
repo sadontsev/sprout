@@ -507,7 +507,7 @@ final class LiveActivityRenderTests: XCTestCase {
     /// The nozzle stays inside the space its bar claims, at the start of a print above all: at 0 %
     /// it stands at the very edge, and any overflow lands on the name above or past the margin.
     @MainActor
-    func testTheRidingNozzleStaysInsideItsBar() throws {
+    func testTheRidingNozzleStaysInsideItsBar() {
         let bar = ExtrusionBar(progress: 0, tint: .green, barHeight: 7,
                                glyphSize: CGSize(width: 18, height: 24), headroom: 23) {
             NozzleMark(bead: .green)
