@@ -7,11 +7,10 @@ import XCTest
 
 /// Renders the Live Activity's own views and measures them.
 ///
-/// **A Live Activity does not start in the Simulator at all**, so the island and the lock-screen
-/// card cannot be photographed before they ship — every layout mistake in this file's history was
-/// found on a real phone, after a TestFlight build, having already cost one. Rendering the views
-/// directly is the only check available before that point, and it catches the whole class of defect
-/// that matters here: content that does not fit the width it is given.
+/// Every layout mistake in this file's history was found on a real phone, after a TestFlight build.
+/// Rendering the views directly catches the class of defect behind most of them, content that does
+/// not fit the space it is given, in every state at once. It cannot show the island's own margins
+/// and corner mask: those need a real Live Activity, which the Simulator does run.
 ///
 /// Two things happen per case. The measurement ASSERTS — a row wider than the slot it lives in is a
 /// failure, whatever it looks like. The PNG is written only when `SPROUT_SHOT_DIR` is set, because
@@ -27,10 +26,13 @@ final class LiveActivityRenderTests: XCTestCase {
     // these fits the real thing; one that fits only a 402pt phone is a layout that breaks on
     // somebody else's.
 
-    /// Expanded Dynamic Island content width. The island is inset from a 393pt screen's edges.
-    static let islandWidth: CGFloat = 371
+    /// The expanded island's bottom region on a 402pt phone: 338pt, read off a running Live
+    /// Activity in the Simulator. The island itself is 373pt; the system keeps the rest as margin.
+    static let islandWidth: CGFloat = 338
     /// Lock-screen card on the NARROWEST phone that has one (375pt class, e.g. SE/mini).
     static let lockScreenWidth: CGFloat = 343
+    /// The system cuts a lock-screen card off below this height.
+    static let maxHeight: CGFloat = 160
 
     // MARK: - States
 
@@ -85,11 +87,60 @@ final class LiveActivityRenderTests: XCTestCase {
         return s
     }
 
+    /// The first minute of a print: nothing extruded, no layer count, no plate image yet. This is the
+    /// state whose nozzle was sliced by the island's corner on a real phone.
+    private func starting() -> PrintActivityAttributes.ContentState {
+        var s = widest()
+        s.stateLabel = "Heating"
+        s.tint = LAColors.heating
+        s.symbol = "thermometer.medium"
+        s.printerName = "H2C"
+        s.name = "Best: 0.2mm layer, 2 walls, 15% infill"
+        s.progress = 0
+        s.layer = 0
+        s.totalLayers = 0
+        return s
+    }
+
+    /// A settled print with a queued job, whose long name must not push the readings to two lines.
+    private func queued() -> PrintActivityAttributes.ContentState {
+        var s = running()
+        s.queueCount = 2
+        s.nextName = "A lid with quite a long file name that never ends, plate 4 of 12"
+        return s
+    }
+
+    /// Every optional line at once: two rows of readings and a queued job.
+    private func tallest() -> PrintActivityAttributes.ContentState {
+        var s = widest()
+        s.queueCount = 2
+        s.nextName = "Lid"
+        return s
+    }
+
+    private func finished() -> PrintActivityAttributes.ContentState {
+        var s = running()
+        s.stateLabel = "Complete"
+        s.finished = true
+        s.progress = 100
+        s.layer = 952
+        s.etaEpochMs = 0
+        s.symbol = "checkmark.circle.fill"
+        return s
+    }
+
+    private func dryingUnits() -> PrintActivityAttributes.ContentState {
+        var s = drying()
+        s.dryUnits = dryRows()
+        return s
+    }
+
     /// An AMS drying cycle — the compact slot shows the spool instead of the nozzle.
     private func drying() -> PrintActivityAttributes.ContentState {
         var s = PrintActivityAttributes.ContentState()
         s.dry = true
         s.stateLabel = "Drying"
+        s.name = "AMS 1 · PLA @ 60°"
         s.tint = LAColors.drying
         s.amsTemp = 55
         s.amsTarget = 60
@@ -188,7 +239,7 @@ final class LiveActivityRenderTests: XCTestCase {
     {
         let counters = idealWidth(
             Text("Layer \(state.layer)/\(state.totalLayers)  \(state.progress)%")
-                .font(.caption2.monospacedDigit()))
+                .font(.system(size: 11, weight: .medium).monospacedDigit()))
         return width - counters - 2 * 10 - 16
     }
 
@@ -257,12 +308,16 @@ final class LiveActivityRenderTests: XCTestCase {
         let style: LiveActivityCountdown.Style
     }
 
-    private static let mono12: Font = .system(size: 12, weight: .medium).monospacedDigit()
+    private static let mono17: Font = .system(size: 17, weight: .semibold).monospacedDigit()
+    private static let mono20: Font = .system(size: 20, weight: .semibold).monospacedDigit()
     private static let mono13: Font = .system(size: 13, weight: .semibold).monospacedDigit()
 
     private var countdownSlots: [CountdownSlotSpec] {
         [
-            CountdownSlotSpec(label: "expanded-trailing", font: Self.mono12, maxWidth: 64, compact: false, style: .remaining),
+            CountdownSlotSpec(label: "expanded-print", font: Self.mono17, maxWidth: 92, compact: false, style: .finishClock),
+            CountdownSlotSpec(label: "expanded-dry", font: Self.mono17, maxWidth: 92, compact: false, style: .remaining),
+            CountdownSlotSpec(label: "card-print", font: Self.mono20, maxWidth: 92, compact: false, style: .finishClock),
+            CountdownSlotSpec(label: "card-dry", font: Self.mono20, maxWidth: 92, compact: false, style: .remaining),
             CountdownSlotSpec(label: "compact-dry", font: Self.mono13, maxWidth: 58, compact: true, style: .finishClock),
             CountdownSlotSpec(label: "compact-print", font: Self.mono13, maxWidth: 58, compact: true, style: .finishClock),
         ]
@@ -421,50 +476,54 @@ final class LiveActivityRenderTests: XCTestCase {
     }
 
 
-    /// The tile must show the WHOLE plate, at every width the region might offer.
-    ///
-    /// The expanded island's leading region width is Apple's to decide and is not published. The
-    /// tile demanded a fixed 44pt, so where the region offered less it overflowed and was clipped —
-    /// the model's edges cut off, and at the extreme only a sliver of the fallback glyph. Reported
-    /// twice from a phone before it was measured here.
+    /// The tile must show the WHOLE image. A TALL one is the only shape that can tell fit from
+    /// fill: filled into a square it became a giant sliver, photographed on a lock screen.
     @MainActor
-    func testThePlateTileNeverCropsTheModel() {
-        let image = borderedSquare()
-        for offered in [44, 40, 36, 30] as [CGFloat] {
-            let e = edgesPresent(LiveActivityShots.plateTile(image), offered: offered)
+    func testTheTileNeverCropsItsImage() {
+        for (label, image) in [("square", borderedSquare()), ("tall", borderedTall())] {
+            let e = edgesPresent(LiveActivityShots.plateTile(image), offered: 48)
             XCTAssertTrue(
                 e.top && e.bottom && e.left && e.right,
-                "offered \(Int(offered))pt: edges lost — top:\(e.top) bottom:\(e.bottom) left:\(e.left) right:\(e.right)")
+                "\(label): edges lost — top:\(e.top) bottom:\(e.bottom) left:\(e.left) right:\(e.right)")
         }
     }
 
-    /// The lock-screen card's tile must not crop either — and a TALL image is the only shape that
-    /// can catch it, which is why the square case above did not.
-    ///
-    /// That slot's second rung is the brand glyph, tall and narrow. Filled into a 56pt square it
-    /// became a giant sliver of nozzle; photographed on a lock screen.
+    // MARK: - The whole layout
+
+    /// No state may outgrow the card: past 160pt the system cuts the bottom off.
     @MainActor
-    func testTheCardTileNeverCropsATallImage() {
-        let e = edgesPresent(LiveActivityShots.cardTile(borderedTall()), offered: 56)
-        XCTAssertTrue(
-            e.top && e.bottom && e.left && e.right,
-            "edges lost — top:\(e.top) bottom:\(e.bottom) left:\(e.left) right:\(e.right)")
+    func testEveryStateFitsTheHeightTheSystemAllows() {
+        for (label, state) in allStates {
+            let card = shoot(LiveActivityShots.lockScreen(state), width: Self.lockScreenWidth, named: "card-\(label)")
+            XCTAssertGreaterThan(card.height, 0, "\(label): card rendered nothing")
+            XCTAssertLessThanOrEqual(card.height, Self.maxHeight, "\(label): card is \(card.height)pt tall")
+            // Beside the camera the state row takes 37pt, and the system keeps about 30pt of margin.
+            let island = shoot(LiveActivityShots.islandBottom(state), width: Self.islandWidth, named: "island-\(label)")
+            XCTAssertGreaterThan(island.height, 0, "\(label): island rendered nothing")
+            XCTAssertLessThanOrEqual(island.height, Self.maxHeight - 37 - 23, "\(label): island is \(island.height)pt tall")
+        }
+    }
+
+    /// The nozzle stays inside the space its bar claims, at the start of a print above all: at 0 %
+    /// it stands at the very edge, and any overflow lands on the name above or past the margin.
+    @MainActor
+    func testTheRidingNozzleStaysInsideItsBar() throws {
+        let bar = ExtrusionBar(progress: 0, tint: .green, barHeight: 7,
+                               glyphSize: CGSize(width: 18, height: 24), headroom: 23) {
+            NozzleMark(bead: .green)
+        }
+        XCTAssertEqual(pixelsOutsideFrame(bar.frame(width: 30), frame: 30), 0)
+    }
+
+    private var allStates: [(String, PrintActivityAttributes.ContentState)] {
+        [("starting", starting()), ("running", running()), ("widest", widest()), ("tallest", tallest()), ("queued", queued()),
+         ("open", openFrame()), ("finished", finished()), ("dry", drying()), ("dry-units", dryingUnits())]
     }
 
     // MARK: - The pictures
 
     @MainActor
-    func testRenderTheCards() {
-        for (label, state) in [("running", running()), ("widest", widest()), ("open", openFrame())] {
-            let island = shoot(
-                LiveActivityShots.islandBottom(state), width: Self.islandWidth,
-                named: "island-\(label)")
-            let card = shoot(
-                LiveActivityShots.lockScreen(state), width: Self.lockScreenWidth,
-                named: "card-\(label)")
-            XCTAssertGreaterThan(island.height, 0, "\(label): island rendered nothing")
-            XCTAssertGreaterThan(card.height, 0, "\(label): card rendered nothing")
-        }
+    func testRenderTheSmallSlots() {
         // Every countdown slot at its cap, with the cap outlined, so truncation is visible. The
         // live slot is used here (ImageRenderer copes with timer text; the hosting controller in
         // `idealWidth` does not), with a twelve-hour range so the widest string is on screen.
@@ -481,20 +540,6 @@ final class LiveActivityRenderTests: XCTestCase {
                 let png = r.uiImage?.pngData()
             {
                 try? png.write(to: URL(fileURLWithPath: dir).appendingPathComponent("countdown-\(slot.label).png"))
-            }
-        }
-        shoot(LiveActivityShots.islandLeading(running()), width: 44, named: "island-leading")
-        shoot(LiveActivityShots.cardTile(borderedTall()), width: 64, named: "card-tile-tall")
-        for offered in [44, 36, 30] as [CGFloat] {
-            let v = LiveActivityShots.plateTile(borderedSquare())
-                .frame(width: offered, height: offered)
-                .padding(3)
-            let r = ImageRenderer(content: v.background(Color.black))
-            r.scale = 8
-            if let dir = ProcessInfo.processInfo.environment["SPROUT_SHOT_DIR"],
-                let png = r.uiImage?.pngData()
-            {
-                try? png.write(to: URL(fileURLWithPath: dir).appendingPathComponent("tile-\(Int(offered)).png"))
             }
         }
         shoot(LiveActivityShots.dryReadout(drying()), width: Self.islandWidth - 20, named: "dry-readout")
