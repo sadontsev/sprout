@@ -453,9 +453,8 @@ curl -sL https://developer.apple.com/tutorials/data/documentation/activitykit.js
 
 Before changing any platform-surface layout — Live Activity, widget, menu bar,
 toolbar, sidebar — read the relevant page first and cite it in the code comment or
-the commit. "It looked right in the screenshot" is not verification: **Live
-Activities do not start in the iOS Simulator at all**, so island and lock-screen
-work can only be confirmed on a device.
+the commit. Then look at it on a running Live Activity: they do start in the
+iOS Simulator (see "RENDER a card layout" below).
 
 ### A Live Activity dies at EIGHT HOURS, and its corpse stays on screen
 
@@ -487,9 +486,9 @@ predicate. **A log line is an assertion; make it one you can defend.**
 
 ### RENDER a card layout before shipping it
 
-A Live Activity never starts in the Simulator, so for a long time the only way to
-see this card was TestFlight, and every layout defect in it was found by a user.
-`SproutTests/LiveActivityRenderTests` renders the views directly instead:
+For a long time the only way to see this card was TestFlight, and every layout
+defect in it was found by a user. `SproutTests/LiveActivityRenderTests` renders the
+views directly, in every state:
 
 ```bash
 SHOT=/tmp/la; DEVELOPER_DIR=/Applications/Xcode-26.3.0.app/Contents/Developer \
@@ -499,6 +498,24 @@ SHOT=/tmp/la; DEVELOPER_DIR=/Applications/Xcode-26.3.0.app/Contents/Developer \
 ```
 
 `TEST_RUNNER_` is required — plain env vars do not reach the test process.
+
+**Then look at a REAL one. Live Activities do start in the Simulator** (seen on iOS
+27.2; this file said otherwise until 2026-12-25). It is the only place the island's
+own margins and corner mask show: the system cut a 16pt glyph in the leading region
+in half, and no direct render could say so. A throwaway host app that calls
+`Activity.request` with a `ContentState`, plus a widget target compiled from
+`SproutWidget/` and `Shared/`, is enough. Traps:
+
+- `simctl io screenshot` leaves the island out. Capture the Simulator's own screen.
+- Expand the island with a touch HELD for about a second; a tap opens the app.
+- "Activity had no descriptor" means it was started too soon after the install.
+- A 1024px image drew as a blank grey tile; 512px (what printers send) is fine.
+
+**The card and the expanded island are ONE layout** (`CardStateLabel`, `CardTime`,
+`CardBody`). Nothing but the state word and the time goes beside the camera. With no
+plate image yet, which is how every print starts, the tile shows the state's
+`symbol`; `iconUri` stays in the wire format but the widget no longer draws it.
+Every state must fit 160pt, asserted by `testEveryStateFitsTheHeightTheSystemAllows`.
 
 Two things that each cost an hour, looking exactly like a hung test:
 

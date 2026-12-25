@@ -1,8 +1,8 @@
 #if os(iOS)
 // Compiled into TWO targets: the widget extension that ships it, and SproutTests, which renders
-// these views to check their layout (a Live Activity never starts in the Simulator, so this is the
-// only look available before a build reaches a phone). The extension compiles `Shared/` itself; the
-// test target gets those types from the Sprout module instead, hence the conditional import.
+// these views to check their layout in every state without a phone. The extension compiles `Shared/`
+// itself; the test target gets those types from the Sprout module instead, hence the conditional
+// import.
 #if SPROUT_TESTS
 @testable import Sprout
 #endif
@@ -23,7 +23,7 @@ struct PrintActivityWidget: Widget {
     /// The system does not inset for the corner ARC, only for the bounds, so a glyph in the top or
     /// bottom row gets sliced by the curve while the middle of the same row is fine. Seen in the
     /// field as "Layer 379/590" rendering as "ayer 379/590" and a countdown losing its last digit.
-    /// Applied to the text near the corners, never to the whole region — see the bottom region.
+    /// Applied to every row alike, so the label, the tile and the counters share one margin.
     static let cornerInset: CGFloat = 10
 
     var body: some WidgetConfiguration {
@@ -42,71 +42,26 @@ struct PrintActivityWidget: Widget {
         } dynamicIsland: { context in
             let tint = Color(hexString: context.state.tint)
             return DynamicIsland {
-                // `priority:` is the API's own way to settle the three regions' claim on one
-                // width — `DynamicIslandExpandedRegion(_:priority:)`, default 0. The sides get 1 so
-                // the centre's long file name yields to them instead of squeezing "Printing" into a
-                // one-letter column and a countdown into three stacked fragments.
+                // The same layout as the lock-screen card (HIG, Live Activities → Lock Screen: "use a
+                // layout similar to the expanded presentation"): state and finish time on either
+                // side of the camera, everything else in the full-width bottom region.
                 //
-                // NOT `.fixedSize()`, which was the previous attempt: it made the leading HStack
-                // demand glyph + full label width, the region clipped the overflow at its leading
-                // edge, and the nozzle came out cropped.
+                // No artwork beside the camera. The system masks these regions to a rounded shape
+                // concentric with the island, so a 16 pt glyph there lost its outer half to the
+                // curve, and the centre region floated the name under the camera, aligned with
+                // nothing.
                 DynamicIslandExpandedRegion(.leading, priority: 1) {
-                    // The plate ALONE. The state label used to sit beside it, and at 44 pt there was
-                    // no longer room for both — "Printing" came out as "Prin...", which is a worse
-                    // reading of the same word. It moved to the centre region, above the file name,
-                    // where it has the width to be a word.
-                    HStack(spacing: 6) {
-                        // ONE mark, not two. The preview and the glyph are rungs of the SAME ladder —
-                        // the glyph is what the slot falls back to when there is no plate — so drawing
-                        // both put two nozzles side by side on every job without a matched plate,
-                        // which is most of them. The preview wins when there is one; otherwise the
-                        // tinted mark stands in for it.
-                        IslandLeading(state: context.state, tint: tint,
-                                      printerId: context.attributes.printerId)
-                    }
+                    CardStateLabel(state: context.state, tint: tint)
+                        .padding(.leading, Self.cornerInset)
                 }
                 DynamicIslandExpandedRegion(.trailing, priority: 1) {
-                    CountdownSlot(
-                        countdown: context.state.countdown(),
-                        font: .system(size: 12, weight: .medium).monospacedDigit(),
-                        maxWidth: 64
-                    )
-                    .foregroundStyle(tint)
-                    .padding(.trailing, Self.cornerInset)
-                }
-                DynamicIslandExpandedRegion(.center) {
-                    // State above name, the same stack the lock-screen card uses — Apple asks the two
-                    // presentations to share a layout (HIG, Live Activities → Lock Screen).
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(context.state.stateLabel)
-                            .font(.system(size: 12, weight: .medium))
-                            .lineLimit(1)
-                            .foregroundStyle(tint)
-                        Text(context.state.name)
-                            .font(.caption2)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                            .foregroundStyle(.secondary)
-                    }
-                    // NO `.frame(maxWidth: .infinity)`. A greedy child expands to fill whatever it
-                    // is offered, which defeats the `priority: 1` the sides carry precisely so the
-                    // centre yields to them: the leading tile was starved to a sliver of the glyph
-                    // and the trailing countdown to "2.". `truncationMode(.middle)` already lets a
-                    // long file name give up width gracefully; it does not need to claim all of it.
-                    .frame(alignment: .leading)
+                    CardTime(state: context.state, tint: tint, size: 17)
+                        .padding(.trailing, Self.cornerInset)
                 }
                 DynamicIslandExpandedRegion(.bottom) {
-                    if let rows = context.state.dryUnits, !rows.isEmpty {
-                        DryUnitRows(rows: rows, tint: tint)
-                            .padding(.horizontal, Self.cornerInset)
-                    } else if context.state.dry == true {
-                        // The same 10 pt inset the counters get. Without it TEMP/HUMIDITY sit where
-                        // the corner arc slices — the "ayer 379/590" failure this file documents.
-                        DryReadout(state: context.state, tint: tint)
-                            .padding(.horizontal, Self.cornerInset)
-                    } else {
-                        IslandBottom(state: context.state, tint: tint)
-                    }
+                    CardBody(state: context.state, tint: tint,
+                             printerId: context.attributes.printerId)
+                        .padding(.horizontal, Self.cornerInset)
                 }
             } compactLeading: {
                 // The BRAND mark, tinted — not `state.symbol`. The design is explicit that the
@@ -166,132 +121,223 @@ struct PrintActivityWidget: Widget {
     }
 }
 
-/// The expanded island's preview. Same ladder as the card's; absent entirely when there is no
-/// image, because an empty tile beside a 16 pt glyph is just clutter.
-///
-/// **44 pt, up from 30.** Touch-and-hold on the compact or minimal presentation is what produces
-/// this view (HIG, Live Activities → Expanded), so it is the one people reach for deliberately —
-/// and Apple's own size table gives the expanded presentation 84–160 pt of height against 371 pt of
-/// width on a 393×852 phone. The old 30 pt tile spent a fraction of that on the one thing worth
-/// enlarging. It stays square and stays in the leading region, which costs the centre 14 pt of the
-/// file name's width; the name already truncates in the middle, and a legible model beats two more
-/// characters of a name.
-/// The expanded island's bottom region for a PRINT: bar, then one line of counters.
-///
-/// Extracted from the `DynamicIsland` builder so it can be rendered on its own — the island cannot
-/// be photographed (a Live Activity does not start in the Simulator at all), so the only way to see
-/// this layout before it ships is to render this view directly. `LiveActivityRenderTests` does that
-/// at real island widths, which is how the temperatures were caught taking a whole extra line.
-private struct IslandBottom: View {
+/// The state word (and which printer), the top-left of both presentations.
+private struct CardStateLabel: View {
     let state: PrintActivityAttributes.ContentState
     let tint: Color
+    /// Off on the island, where the camera leaves room for the state word alone.
+    var showsPrinter: Bool = false
 
     var body: some View {
-        let temps = TempsRow(state: state, tint: tint)
-        return VStack(spacing: 5) {
-            ExtrusionBar(
-                progress: Double(state.progress) / 100,
-                tint: tint,
-                riding: ExtrusionRider.rides(tintHex: state.tint, finished: state.finished)
-            ) {
-                NozzleMark(bead: tint)
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Text(state.stateLabel)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(tint)
+            if showsPrinter, !state.printerName.isEmpty {
+                Text(state.printerName)
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(.secondary)
             }
-            if temps.hasAny {
-                // One line when the readings fit, two when they do not — asked of the layout system
-                // rather than decided here, because the answer depends on the numbers.
-                //
-                // The temperatures had a row of their own, which left the space between "Layer
-                // 731/952" and "82%" — over half the island — empty while making the card a line
-                // taller. Moving them onto that line fixes the ordinary case and breaks the worst
-                // one: a dual-nozzle enclosed machine mid-heat wants 291pt of readings against
-                // 206pt of free space, and every target truncated to "L 148° →…". Losing all four
-                // targets is worse than spending a line, and the targets are the numbers that
-                // answer "how long".
-                //
-                // `ViewThatFits` picks the first child whose IDEAL size fits the width it is
-                // offered, so the one-line form is used exactly when it does not have to shrink.
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 8) {
-                        counter("Layer \(state.layer)/\(state.totalLayers)")
-                        Spacer(minLength: 4)
-                        temps
-                        Spacer(minLength: 4)
-                        counter("\(state.progress)%")
-                    }
-                    // Stacked, and the temperatures share the LEFT margin with "Layer" rather
-                    // than centring themselves under a row that is pinned to both edges.
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack {
-                            counter("Layer \(state.layer)/\(state.totalLayers)")
-                            Spacer()
-                            counter("\(state.progress)%")
+        }
+        // Two lines on the island: the label can be a printer STAGE ("Calibrating extrusion flow"),
+        // at the start of a print above all, and there is about 95 pt beside the camera.
+        .lineLimit(showsPrinter ? 1 : 2)
+        .minimumScaleFactor(0.75)
+    }
+}
+
+/// The answer, top-right of both presentations.
+///
+/// A print has an appointment ("come back at 21:47"), so it shows a clock, the same one the compact
+/// island shows. A dry cycle has a length ("another 5h 44m"), so it shows the time left.
+private struct CardTime: View {
+    let state: PrintActivityAttributes.ContentState
+    let tint: Color
+    let size: CGFloat
+
+    var body: some View {
+        CountdownSlot(
+            countdown: state.countdown(),
+            font: .system(size: size, weight: .semibold).monospacedDigit(),
+            maxWidth: 92,
+            style: state.dry == true ? .remaining : .finishClock
+        )
+        .foregroundStyle(state.dry == true ? AnyShapeStyle(tint) : AnyShapeStyle(.primary))
+    }
+}
+
+/// Everything below the state and the time, shared by the lock-screen card and the expanded island.
+///
+/// One view, so the two presentations cannot drift: they used to be two layouts, and each had its
+/// own way of being wrong. The readings get the FULL width. They sat in the card's middle column
+/// once, a third of it, where they wrapped to three lines and the name lost its middle.
+private struct CardBody: View {
+    let state: PrintActivityAttributes.ContentState
+    let tint: Color
+    let printerId: Int
+
+    private var riding: Bool { ExtrusionRider.rides(tintHex: state.tint, finished: state.finished) }
+
+    var body: some View {
+        if let rows = state.dryUnits, !rows.isEmpty {
+            DryUnitRows(rows: rows, tint: tint)
+        } else {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 12) {
+                    CardTile(state: state, tint: tint, printerId: printerId)
+                    VStack(alignment: .leading, spacing: state.dry == true ? 4 : 0) {
+                        if !state.name.isEmpty {
+                            // The headline: WHAT is being printed. live-activities.md:94, "Use
+                            // large, heavier-weight text".
+                            Text(state.name)
+                                .font(.system(size: 16, weight: .semibold))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                                .truncationMode(.middle)
+                                .foregroundStyle(.primary)
                         }
-                        temps
+                        if state.dry == true {
+                            DryReadout(state: state, tint: tint)
+                        } else {
+                            ExtrusionBar(
+                                progress: Double(state.progress) / 100,
+                                tint: tint,
+                                riding: riding,
+                                barHeight: 7,
+                                glyphSize: CGSize(width: 18, height: 24),
+                                // The glyph's whole height above the bar (24, less the 6 it sinks
+                                // into it), so the nozzle never reaches the name.
+                                headroom: 23
+                            ) { NozzleMark(bead: tint) }
+                            // A bar with no nozzle claims no headroom, and would touch the name.
+                            .padding(.top, riding ? 0 : 8)
+                        }
                     }
                 }
-                // Only the TEXT is inset, not the bar. The bar is a rectangle whose ends read as
-                // deliberate against the curve; a glyph half-eaten by it reads as a bug — "Layer"
-                // was arriving as "ayer".
-                .padding(.horizontal, PrintActivityWidget.cornerInset)
-            } else {
-                HStack {
-                    counter("Layer \(state.layer)/\(state.totalLayers)")
-                    Spacer()
-                    counter("\(state.progress)%")
-                }
-                .padding(.horizontal, PrintActivityWidget.cornerInset)
+                if state.dry != true { readings }
             }
         }
     }
 
-    /// `LocalizedStringKey`, not `String`, and that is not cosmetic: interpolating an `Int` into a
-    /// `LocalizedStringKey` groups it — "Layer 1,731/1,952" — while a plain `String` does not. The
-    /// lock-screen card builds this label from a literal and so has always grouped; taking a
-    /// `String` here silently dropped the separators on the island alone, and the same print then
-    /// read two different ways depending on where you looked at it.
+    /// One line when the readings fit, two when they do not. Never truncated: a clipped "L 148°→…"
+    /// drops the target, and the target is the number that answers "how long".
+    ///
+    /// Two lines leave no room for "Up next": with it the card passes the 160 pt the system allows
+    /// and loses its bottom. They only happen while everything is heating, so it waits.
+    @ViewBuilder private var readings: some View {
+        let temps = TempsRow(state: state, tint: tint)
+        if temps.hasAny {
+            ViewThatFits(in: .horizontal) {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 8) {
+                        layers
+                        temps
+                        Spacer(minLength: 0)
+                        percent
+                    }
+                    upNext
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    counters
+                    temps
+                }
+            }
+        } else {
+            VStack(alignment: .leading, spacing: 3) {
+                counters
+                upNext
+            }
+        }
+    }
+
+    /// Takes the width it is given rather than asking for its own: inside `ViewThatFits` a long name
+    /// would otherwise be what decides whether the readings fit.
+    @ViewBuilder private var upNext: some View {
+        if state.queueCount > 0, !state.nextName.isEmpty {
+            Text(verbatim: "Up next · \(state.nextName)")
+                .font(.system(size: 11))
+                .lineLimit(1)
+                .foregroundStyle(.secondary)
+                .frame(minWidth: 0, idealWidth: 0, maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    @ViewBuilder private var counters: some View {
+        if hasCounters {
+            HStack {
+                layers
+                Spacer()
+                percent
+            }
+        }
+    }
+
+    /// Absent until the printer knows its layer count: a print starts out reporting `0/0`.
+    @ViewBuilder private var layers: some View {
+        if state.totalLayers > 0 { counter("Layer \(state.layer)/\(state.totalLayers)") }
+    }
+
+    /// Absent with the layer count until something has printed: "0%" on a line of its own said
+    /// nothing the empty bar does not.
+    @ViewBuilder private var percent: some View {
+        if hasCounters { counter("\(state.progress)%") }
+    }
+
+    private var hasCounters: Bool { state.totalLayers > 0 || state.progress > 0 }
+
+    /// `LocalizedStringKey`, not `String`: it groups an interpolated `Int`, "Layer 1,731/1,952".
     private func counter(_ text: LocalizedStringKey) -> some View {
         Text(text)
-            .font(.caption2.monospacedDigit())
+            .font(.system(size: 11, weight: .medium).monospacedDigit())
             .foregroundStyle(.secondary)
             .lineLimit(1)
     }
 }
 
-private struct IslandLeading: View {
+/// The 48 pt tile: the plate render, else the state's symbol, else (drying) the spool.
+///
+/// The fallback is NOT the nozzle. The nozzle already rides the bar, and at 0 % the two stood side
+/// by side. A print has no plate image until the app has fetched one, so this is what every print
+/// starts with.
+private struct CardTile: View {
     let state: PrintActivityAttributes.ContentState
     let tint: Color
     let printerId: Int
 
+    static let side: CGFloat = 48
+
     var body: some View {
-        // The PLATE only. `iconUri` is deliberately not a fallback here: it is the brand nozzle, and
-        // showing it in the tile would put the same mark in the tile and beside it.
-        //
-        // Through `plateURI`, not `state.modelUri`: a Trellis push carries no plate, so reading the
-        // pushed value alone made the tile empty on every server-driven update.
-        if state.dry != true,
-           let image = LockScreenCard.loadImage(
+        if state.dry == true {
+            Self.framed(SpoolGlyph(size: 26, tint: tint), ground: tint.opacity(0.14))
+        } else if let image = Self.loadImage(
             LiveActivityArt.plateURI(printerId: printerId, jobName: state.name,
                                      plate: state.plate, archiveId: state.archiveId,
                                      carried: state.modelUri)) {
-            // FIT into what the region offers, not a hard 44.
-            //
-            // `.frame(width: 44, height: 44)` is a DEMAND: when the expanded island's leading region
-            // is narrower than that — and it is, its width is Apple's to decide and not published —
-            // the tile overflows and the region clips it, cutting the model's left and right edges.
-            // The same fault at its extreme is what showed a sliver of the fallback glyph.
-            //
-            // `scaledToFit` + `maxWidth/maxHeight` shrinks to whatever it is given instead, so the
-            // whole model is always visible. Fit rather than fill costs nothing on a plate render,
-            // which is square (measured: the printer's own cover is 512x512), and a non-square one
-            // letterboxes onto the tile's own ground rather than losing its edges.
-            Image(uiImage: image)
-                .resizable()
-                .scaledToFit()
-                .frame(maxWidth: 44, maxHeight: 44)
-                .modifier(PreviewTile(radius: 10))
+            Self.plate(image)
         } else {
-            IslandMark(state: state, tint: tint, size: 16)
+            Self.framed(
+                Image(systemName: state.symbol).font(.system(size: 22)).foregroundStyle(tint),
+                ground: tint.opacity(0.14))
         }
+    }
+
+    /// FIT, not fill: a plate render is square, and anything that is not must letterbox rather than
+    /// lose its edges. `LiveActivityRenderTests` checks it with a tall image.
+    static func plate(_ image: UIImage) -> some View {
+        framed(Image(uiImage: image).resizable().scaledToFit(),
+               ground: Color(red: 0.075, green: 0.082, blue: 0.090))
+    }
+
+    private static func framed(_ content: some View, ground: Color) -> some View {
+        content
+            .frame(width: side, height: side)
+            .background(ground)
+            .modifier(PreviewTile())
+    }
+
+    static func loadImage(_ uri: String) -> UIImage? {
+        guard !uri.isEmpty, let url = URL(string: uri), let data = try? Data(contentsOf: url) else { return nil }
+        return UIImage(data: data)
     }
 }
 
@@ -410,7 +456,7 @@ private struct CountdownSlot: View {
             .lineLimit(1)
             .minimumScaleFactor(0.75)
             .multilineTextAlignment(.trailing)
-            .frame(maxWidth: maxWidth)
+            .frame(maxWidth: maxWidth, alignment: .trailing)
     }
 }
 
@@ -423,204 +469,21 @@ private struct LockScreenCard: View {
     private var tint: Color { Color(hexString: state.tint) }
 
     var body: some View {
-        // THREE COLUMNS, not four stacked rows.
-        //
-        // The old card was a leading glyph and then everything else in one column: title, name,
-        // bar, and a stats row. Every one of those lines pinned something to the left edge and
-        // something to the right, so the card read as two ragged margins with a hole down the
-        // middle, and the one value worth glancing at — when it finishes — was the same size as
-        // the nozzle temperatures.
-        //
-        // Now the middle column carries the identity and the progress, and the trailing column is
-        // a single block for the answer. Nothing is pinned to a corner for want of anywhere else.
-        HStack(alignment: .center, spacing: 12) {
-            leadingVisual
-
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text(state.stateLabel)
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(tint)
-                    if !state.printerName.isEmpty {
-                        Text(state.printerName)
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
-                if !state.name.isEmpty {
-                    // The headline, because it is the SUBJECT — what is being printed. It used to be
-                    // 12pt regular `.secondary`, i.e. smaller and fainter than the state word above
-                    // it, which inverted the hierarchy: the card shouted "Printing" and whispered
-                    // what. live-activities.md:94 — "Use large, heavier-weight text — a medium
-                    // weight or higher … make sure key information is legible at a glance."
-                    Text(state.name)
-                        .font(.system(size: 16, weight: .semibold))
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .foregroundStyle(.secondary)
-                }
-
-                if let rows = state.dryUnits, !rows.isEmpty {
-                    DryUnitRows(rows: rows, tint: tint)
-                } else if state.dry == true {
-                    DryReadout(state: state, tint: tint)
-                } else {
-                    ExtrusionBar(
-                        progress: Double(state.progress) / 100,
-                        tint: tint,
-                        riding: ExtrusionRider.rides(tintHex: state.tint, finished: state.finished),
-                        // 5 read as a hairline once the card is drawn at Mac size beside the
-                        // countdown. live-activities.md:113: "When separating a block of content,
-                        // place it in an inset container shape or use a thick line."
-                        barHeight: 7,
-                        // 11 is the mock's margin, and the glyph is 20 tall, so it overflowed nine
-                        // points into the line above and sat against the file name. Reserving the
-                        // glyph's own height plus a little keeps the design's look without the
-                        // collision.
-                        headroom: 16
-                    ) { riderGlyph }
-
-                    // Counters and temperatures on ONE line when they fit, stacked when they do
-                    // not — and stacked LEFT-ALIGNED, on the same margin as everything else in this
-                    // column.
-                    //
-                    // This column is roughly a third of the card, not the card: the leading visual
-                    // and the countdown block take the rest. A single fixed row tuned for the width
-                    // of the expanded island clipped every reading here to "L…  R 2…  B…  C 3…",
-                    // and squeezing the readings in beside "Layer 731/952" instead left that label
-                    // floating against a two-row block on no shared baseline. Given a whole row they
-                    // simply line up.
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 8) {
-                            layerCount
-                            temps
-                            Spacer(minLength: 0)
-                        }
-                        VStack(alignment: .leading, spacing: 3) {
-                            layerCount
-                            temps
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .foregroundStyle(.secondary)
-
-                    if state.queueCount > 0, !state.nextName.isEmpty {
-                        Text(verbatim: "Up next · \(state.nextName)")
-                            .font(.system(size: 10))
-                            .lineLimit(1)
-                            .foregroundStyle(.secondary)
-                    }
-                }
+        VStack(spacing: 6) {
+            HStack(alignment: .firstTextBaseline) {
+                CardStateLabel(state: state, tint: tint, showsPrinter: true)
+                Spacer(minLength: 8)
+                CardTime(state: state, tint: tint, size: 20)
+                    .fixedSize()
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-
-            // The answer, given the weight it earns. Percentage sits under the time as its
-            // subtitle rather than competing with the layer counter for the same line.
-            // Both kinds get the trailing block. The drying card used to be the ONLY card with no
-            // time on it — `DryReadout` replaced the block entirely — even though `etaEpochMs` is
-            // populated for a dry cycle and the island already showed it.
-            //
-            // A DURATION, not a wall clock, and that is the whole distinction: a print has an
-            // appointment ("come back at 21:47"), a dry cycle has a length ("another 5h 44m"). Nobody
-            // plans their evening around when the filament finishes drying.
-            VStack(alignment: .trailing, spacing: 1) {
-                CountdownSlot(
-                    countdown: state.countdown(),
-                    font: .system(size: 19, weight: .semibold).monospacedDigit(),
-                    maxWidth: 92,
-                    style: state.dry == true ? .remaining : .finishClock
-                )
-                .foregroundStyle(state.dry == true ? AnyShapeStyle(tint) : AnyShapeStyle(.primary))
-                if state.dry == true {
-                    Text("left")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                } else {
-                    Text("\(state.progress)%")
-                        .font(.system(size: 12, weight: .medium).monospacedDigit())
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .fixedSize(horizontal: true, vertical: false)
+            CardBody(state: state, tint: tint, printerId: printerId)
         }
+        // live-activities.md:195, "The standard layout margin … is 14 points."
         .padding(14)
-    }
-
-    /// 56 pt, up from 44: the slot shows the PRINT, not the app.
-    ///
-    /// Fallback ladder, first that loads wins — `modelUri` (the plate render), then `iconUri` (the
-    /// brand glyph), then the SF Symbol. All three live in the App Group because the widget is a
-    /// separate process and cannot reach the app's sandbox; see `LiveActivityArt`, which is what
-    /// finally puts them there. Until that landed every card fell to step 3, so the "fallback" was
-    /// the only thing anyone ever saw.
-    ///
-    /// A drying card never has a plate to show, so it gets the spool tile instead of an empty well.
-    @ViewBuilder
-    private var leadingVisual: some View {
-        if state.dry == true {
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(tint.opacity(0.14))
-                .frame(width: 56, height: 56)
-                .overlay { SpoolGlyph(size: 28, tint: tint) }
-        } else if let image = Self.loadImage(
-            LiveActivityArt.plateURI(printerId: printerId, jobName: state.name,
-                                     plate: state.plate, archiveId: state.archiveId,
-                                     carried: state.modelUri)) ?? Self.loadImage(state.iconUri) {
-            // FIT inside a fixed tile, not fill-and-clip.
-            //
-            // The original note said fitting "letterboxed the model into a corner of an empty
-            // slot", and filling does avoid that for a plate render — which is square, so filling
-            // and fitting are the same thing there. But this slot's SECOND rung is the brand glyph,
-            // which is tall and narrow, and filling a 56pt square with it cropped it to a giant
-            // sliver of nozzle. Photographed on a lock screen.
-            //
-            // The tile stays a fixed 56 and the image fits inside it, so the tile is uniform
-            // whatever rung filled it — the same shape the SF Symbol rung below already uses — and
-            // nothing is ever cut. `LiveActivityRenderTests` checks it with a TALL image, because a
-            // square one cannot tell the two apart.
-            Image(uiImage: image)
-                .resizable()
-                .scaledToFit()
-                .padding(4)
-                .frame(width: 56, height: 56)
-                .background(Color(red: 0.075, green: 0.082, blue: 0.090))
-                .modifier(PreviewTile())
-        } else {
-            Image(systemName: state.symbol)
-                .font(.system(size: 26))
-                .foregroundStyle(tint)
-                .frame(width: 56, height: 56)
-                .background(Color(red: 0.075, green: 0.082, blue: 0.090))
-                .modifier(PreviewTile())
-        }
-    }
-
-    /// The nozzle that rides the bar.
-    ///
-    /// DRAWN, not the App Group PNG. That PNG is the tab asset, which carries the bed plate as its
-    /// fifth shape — riding the bar with it stacked the artwork's own plate line on the bar's line.
-    /// `NozzleMark` is the design's crop, and being a view rather than a file is also what lets the
-    /// bead take the tint while the body stays grey.
-    private var riderGlyph: some View { NozzleMark(bead: tint) }
-
-    private var temps: some View { TempsRow(state: state, tint: tint) }
-
-    @ViewBuilder private var layerCount: some View {
-        if state.totalLayers > 0 {
-            Text("Layer \(state.layer)/\(state.totalLayers)")
-                .font(.system(size: 11, weight: .medium).monospacedDigit())
-                .lineLimit(1)
-        }
-    }
-
-    static func loadImage(_ uri: String) -> UIImage? {
-        guard !uri.isEmpty, let url = URL(string: uri), let data = try? Data(contentsOf: url) else { return nil }
-        return UIImage(data: data)
     }
 }
 
-/// `N 148° → 220°  B 55° → 60°`, shared by the lock-screen card and the expanded island.
+/// `N 148°→220°  B 55°→60°`, shared by the lock-screen card and the expanded island.
 ///
 /// One view rather than two, because the island's numbers used to be missing entirely and the fix
 /// for that must not become a second copy that drifts from the card's. Apple's own guidance for the
@@ -630,7 +493,7 @@ private struct LockScreenCard: View {
 private struct TempsRow: View {
     let state: PrintActivityAttributes.ContentState
     let tint: Color
-    var size: CGFloat = 10
+    var size: CGFloat = 11
 
     /// Nothing to say when every reading is zero — an offline or idle card. Apple asks for the
     /// height to shrink when there is less to show, so this returning empty is load-bearing rather
@@ -660,15 +523,8 @@ private struct TempsRow: View {
     }
 
     var body: some View {
-        // One row where it fits, two where it does not — the row adapts to the width it is GIVEN,
-        // which is not the same as the width of the surface it is on. That distinction is what this
-        // view got wrong: the expanded island hands the row most of its width, while the lock-screen
-        // card's middle column is a third of the card, and a single fixed layout tuned for the
-        // island truncated every reading to "L…  R 2…  B…  C 3…" on the card.
-        //
-        // Truncation is the one outcome that must never happen here: a clipped "L 148° →…" drops
-        // the target, and the target is the number that answers "how long". Two rows cost a line;
-        // a clipped row costs the information.
+        // One row where it fits the width it is GIVEN, two where it does not. Truncation is the one
+        // outcome that must never happen: it drops the target.
         ViewThatFits(in: .horizontal) {
             HStack(spacing: 8) {
                 heads
@@ -685,13 +541,13 @@ private struct TempsRow: View {
         .fixedSize(horizontal: false, vertical: true)
     }
 
-    /// `N 148° → 220°` while a target is being chased, `N 220°` once it is reached. The target was
+    /// `N 148°→220°` while a target is being chased, `N 220°` once it is reached. The target was
     /// accepted and dropped once, so a heating card said nothing about what it was heating TO —
     /// which on the one card that exists to answer "how long" is the number that answers it.
     private func pair(_ label: String, _ now: Int, _ target: Int, active: Bool) -> some View {
-        Text(target > 0 && target != now ? "\(label) \(now)° → \(target)°" : "\(label) \(now)°")
+        Text(target > 0 && target != now ? "\(label) \(now)°→\(target)°" : "\(label) \(now)°")
             .font(.system(size: size, weight: active ? .semibold : .regular).monospacedDigit())
-            .foregroundStyle(active ? AnyShapeStyle(tint) : AnyShapeStyle(.tertiary))
+            .foregroundStyle(active ? AnyShapeStyle(tint) : AnyShapeStyle(.secondary))
     }
 }
 
@@ -740,7 +596,7 @@ private struct DryUnitRows: View {
                         .foregroundStyle(.secondary)
                     Text("\(row.humidity)%")
                         .font(.system(size: 11).monospacedDigit())
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(.secondary)
                     Spacer(minLength: 4)
                     Text(Self.short(row.minutesLeft))
                         .font(.system(size: 11, weight: .medium).monospacedDigit())
@@ -778,7 +634,7 @@ private struct DryReadout: View {
             Text(label)
                 .font(.system(size: 8, weight: .semibold))
                 .tracking(0.8)
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(.secondary)
             HStack(alignment: .firstTextBaseline, spacing: 4) {
                 Text(value)
                     .font(.system(size: 13, weight: .semibold).monospacedDigit())
@@ -786,7 +642,7 @@ private struct DryReadout: View {
                 if let target {
                     Text(target)
                         .font(.system(size: 10).monospacedDigit())
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(.secondary)
                 }
             }
         }
@@ -814,15 +670,14 @@ extension Color {
 /// Renderable handles on the card's private views, for `LiveActivityRenderTests`.
 ///
 /// These views are `private` and must stay that way — they are the widget's internals, not API. The
-/// harness lives in this file for that reason alone. It exists because **a Live Activity cannot be
-/// photographed before it ships**: the Simulator does not start one at all, so the island and the
-/// lock-screen card could only ever be checked on a real device, after a TestFlight build. Rendering
-/// the same views directly is the only way to see a layout mistake before a user does — which is how
-/// the chamber reading was found taking a whole extra row.
+/// harness lives in this file for that reason alone. Rendering them directly covers every state in
+/// seconds. It does NOT show what the system does to the regions (its margins, its corner mask): for
+/// that, run a real Live Activity in the Simulator — AGENT-REFERENCE.md, "RENDER a card layout".
 enum LiveActivityShots {
-    /// The expanded Dynamic Island's bottom region — bar and counters.
+    /// The expanded Dynamic Island's bottom region.
     static func islandBottom(_ state: PrintActivityAttributes.ContentState) -> some View {
-        IslandBottom(state: state, tint: Color(hexString: state.tint))
+        CardBody(state: state, tint: Color(hexString: state.tint), printerId: 2)
+            .padding(.horizontal, PrintActivityWidget.cornerInset)
             .environment(\.colorScheme, .dark)
     }
 
@@ -853,34 +708,8 @@ enum LiveActivityShots {
             .environment(\.colorScheme, .dark)
     }
 
-    /// The expanded island's leading tile (plate preview, or the glyph it falls back to).
-    static func islandLeading(_ state: PrintActivityAttributes.ContentState, printerId: Int = 2) -> some View {
-        IslandLeading(state: state, tint: Color(hexString: state.tint), printerId: printerId)
-            .environment(\.colorScheme, .dark)
-    }
-
-    /// The LOCK-SCREEN card's leading tile chain, over an image supplied directly.
-    static func cardTile(_ image: UIImage) -> some View {
-        Image(uiImage: image)
-            .resizable()
-            .scaledToFit()
-            .padding(4)
-            .frame(width: 56, height: 56)
-            .background(Color(red: 0.075, green: 0.082, blue: 0.090))
-            .modifier(PreviewTile())
-    }
-
-    /// The plate tile's exact modifier chain, over an image supplied directly.
-    ///
-    /// `IslandLeading` loads its image from the App Group, which a test has no way to populate — so
-    /// the chain is exposed on its own. This is the thing that was cropping.
-    static func plateTile(_ image: UIImage) -> some View {
-        Image(uiImage: image)
-            .resizable()
-            .scaledToFit()
-            .frame(maxWidth: 44, maxHeight: 44)
-            .modifier(PreviewTile(radius: 10))
-    }
+    /// The tile over an image supplied directly: the App Group is out of a test's reach.
+    static func plateTile(_ image: UIImage) -> some View { CardTile.plate(image) }
 
     /// A single-unit drying card's readout.
     static func dryReadout(_ state: PrintActivityAttributes.ContentState) -> some View {
@@ -893,11 +722,6 @@ enum LiveActivityShots {
                             tint: String = LAColors.drying) -> some View {
         DryUnitRows(rows: rows, tint: Color(hexString: tint))
             .environment(\.colorScheme, .dark)
-    }
-
-    /// True when this state has temperatures to show at all — mirrors `TempsRow.hasAny`.
-    static func hasTemps(_ state: PrintActivityAttributes.ContentState) -> Bool {
-        TempsRow(state: state, tint: .green).hasAny
     }
 }
 #endif
